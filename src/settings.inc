@@ -1,13 +1,20 @@
 // ================================================================== Saved settings
 //
-// The switches and sliders in Forge's menu are kept in mhgu_recomp_qol.ini in the game folder (MHGU Recomp runs in its
-// own folder, where mhgurecomp.ini and forge_imgui.ini are). The file is read once in forge_onInit, before the hooks
-// are installed: a feature whose hooks fail is still switched off for that session, as before, and its saved value is
-// left in the file as it was. A change made in the menu is written once the values have stayed the same for a moment,
-// so a slider being dragged is written once, after it is let go.
+// The switches and sliders in Forge's menu are kept in mhgu_recomp_qol.ini in the game's save data (savedata:/, on the
+// PC MHGU Recomp's save folder, %APPDATA%\MHGURecomp\save\save_0, beside the game's own save and other plugins'
+// settings). It goes through Forge's save-data mount (the game's own, with its lock; unmounting commits) and nn::fs.
+// The game's save system isn't up yet in forge_onInit, so the file is read from forge_onUpdate, tried once a second
+// until the save can be mounted. Every setting is read where it is used, so a value applied then takes effect at once.
+// A feature whose hooks failed stays off: its value from the file is kept for the file only. A change made in the
+// menu is written once the values have stayed the same for a moment, so a slider being dragged is written once, after
+// it is let go; nothing is written before the file has been read.
 //
-// The file goes through ImGui's ImFileOpen / Read / Write / Close, which MHGU Recomp's Forge maps to a file on the PC.
-// No save data is mounted or touched. Without the file (or with a Forge that can't open it) the defaults apply, as before.
+// Up to 1.18.1 the file was in the game folder (next to mhgurecomp.ini), through ImGui's ImFileOpen. That file is
+// still read in forge_onInit (before the hooks: a feature whose hooks fail is switched off below, as before); if the
+// save data has no settings file yet, its values are written there. The old file is never written again.
+// (Newer recomp Forges open only app:/ and rom:/ files through ImGui: there the old file isn't read, and it has to be
+// copied into the save folder by hand.)
+// Without either file the defaults apply.
 
 typedef unsigned long long u64;
 
@@ -15,12 +22,31 @@ extern u32 igImFileOpen(const char *filename, const char *mode); // (0: not open
 extern bool igImFileClose(u32 file);
 extern u64 igImFileGetSize(u32 file);
 extern u64 igImFileRead(void *data, u64 size, u64 count, u32 file);
-extern u64 igImFileWrite(const void *data, u64 size, u64 count, u32 file);
+
+// Forge's save-data API: mounts the game's save through its sSavedata manager (counted; 0 while the save system isn't
+// up); unmounting commits what was written
+extern u8 forge_fs_mountSaveData(void);
+extern void forge_fs_unmountSaveData(void);
+extern const char *forge_fs_getSaveDataMountPoint(void); // ("savedata")
+// nn::fs (the game's SDK)
+extern u32 _ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci(u32 *handle, const char *path, int mode);
+extern u32 _ZN2nn2fs11GetFileSizeEPxNS0_10FileHandleE(long long *size, u32 handle);
+extern u32 _ZN2nn2fs8ReadFileENS0_10FileHandleExPvj(u32 handle, long long offset, void *buf, u32 size);
+extern u32 _ZN2nn2fs10CreateFileEPKcx(const char *path, long long size);
+extern u32 _ZN2nn2fs11SetFileSizeENS0_10FileHandleEx(u32 handle, long long size);
+extern u32 _ZN2nn2fs9WriteFileENS0_10FileHandleExPKvjRKNS0_11WriteOptionE(u32 handle, long long offset,
+                                                                          const void *buf, u32 size, const int *option);
+extern void _ZN2nn2fs9CloseFileENS0_10FileHandleE(u32 handle);
+#define FS_OPEN_READ 1
+#define FS_OPEN_WRITE_APPEND 6 // (write | allow append)
+#define FS_WRITE_FLUSH 1
+static bool fs_missing(u32 code) { return (code & 0x3FFFFF) == 0x202; } // (nn::fs ResultPathNotFound)
 
 #define SETTINGS_SECTION "[MHGU Recomp QoL]"
 #define SETTINGS_MAX_FILE 4096
 #define SETTINGS_SAVE_DELAY 30    // frames without a change before it is written (about half a second)
 #define SETTINGS_RETRY_DELAY 600  // frames before a failed write is tried again (about 10 s)
+#define SETTINGS_MOUNT_DELAY 60   // frames between attempts to read the file while the save system isn't up (1 s)
 
 typedef struct {
     const char *key;
@@ -65,7 +91,10 @@ static const Setting g_settings[] = {
 static float g_setting_saved[SETTING_COUNT]; // what the file holds (read, or last written; the default when absent)
 static float g_setting_seen[SETTING_COUNT];  // the values last frame (to wait for a slider to be let go)
 static bool g_settings_ready, g_settings_failed;
+static bool g_settings_read;   // the save data's file read (or found missing): from here on, changes are written
+static bool g_settings_legacy; // the old file in the game folder was read in forge_onInit
 static u32 g_settings_wait; // frames the changed values have stayed the same
+static char g_settings_path[48]; // "savedata:/mhgu_recomp_qol.ini"
 static u32 g_settings_status = T_COUNT; // (a text of lang.inc; T_COUNT: none yet)
 
 static float setting_get(const Setting *s) {
@@ -74,19 +103,23 @@ static float setting_get(const Setting *s) {
 }
 static bool setting_available(const Setting *s) { return !s->available || *s->available; }
 
-static void setting_set(const Setting *s, float v) {
+// The value as the setting would hold it (a list's index, a switch's 1 / 0, a slider within its range)
+static float setting_normalize(const Setting *s, float v) {
     if (s->choice) {
         u32 i = v > 0.0f ? (u32)(v + 0.5f) : 0;
-        *s->choice = i < s->count ? i : 0;
-        return;
+        return (float)(i < s->count ? i : 0);
     }
-    if (s->flag) {
-        *s->flag = v != 0.0f;
-        return;
-    }
+    if (s->flag) return v != 0.0f ? 1.0f : 0.0f;
     if (v < s->min) v = s->min;
     if (v > s->max) v = s->max;
-    *s->value = v;
+    return v;
+}
+
+static void setting_set(const Setting *s, float v) {
+    v = setting_normalize(s, v);
+    if (s->choice) *s->choice = (u32)v;
+    else if (s->flag) *s->flag = v != 0.0f;
+    else *s->value = v;
 }
 
 // ------------------------------------------------------------------ the file's text
@@ -135,8 +168,9 @@ static bool text_same_nocase(const char *a, const char *b, u32 n) { // (as text_
 
 static bool is_space(char c) { return c == ' ' || c == '\t' || c == '\r'; }
 
-// Applies every "key = value" line of the file it knows; others (comments, sections, old keys) are skipped
-static u32 settings_parse(const char *text, u32 size) {
+// Applies every "key = value" line of the file it knows; others (comments, sections, old keys) are skipped. After the
+// hooks (hooks_done), an unavailable feature's value is kept for the file only: it stays switched off.
+static u32 settings_parse(const char *text, u32 size, bool hooks_done) {
     u32 applied = 0;
     for (u32 at = 0; at < size;) {
         u32 end = at;
@@ -160,8 +194,12 @@ static u32 settings_parse(const char *text, u32 size) {
             for (u32 k = 0; g_settings[i].names && k < g_settings[i].count && !named; k++)
                 if (text_same_nocase(g_settings[i].names[k], text + v, b - v)) value = (float)k, named = true;
             if (named || (!g_settings[i].names && text_value(text + v, b - v, &value))) {
-                setting_set(&g_settings[i], value);
-                g_setting_saved[i] = setting_get(&g_settings[i]);
+                if (hooks_done && !setting_available(&g_settings[i])) {
+                    g_setting_saved[i] = setting_normalize(&g_settings[i], value);
+                } else {
+                    setting_set(&g_settings[i], value);
+                    g_setting_saved[i] = setting_get(&g_settings[i]);
+                }
                 applied++;
             }
             break;
@@ -200,6 +238,36 @@ static u32 text_put_value(char *out, u32 at, const Setting *s, float v) {
 
 // ------------------------------------------------------------------ reading and writing
 
+// Mounts the save data and builds the file's path; false while the game's save system isn't up
+static bool save_begin(void) {
+    if (!(forge_fs_mountSaveData() & 1)) return false;
+    if (!g_settings_path[0]) {
+        const char *m = forge_fs_getSaveDataMountPoint(), *f = ":/" SETTINGS_FILE;
+        u32 n = 0;
+        while (m && m[n] && n < 16) g_settings_path[n] = m[n], n++;
+        while (*f && n < sizeof g_settings_path - 1) g_settings_path[n++] = *f++;
+        g_settings_path[n] = 0;
+    }
+    return true;
+}
+static void save_end(void) { forge_fs_unmountSaveData(); } // (commits what was written)
+
+// Writes the file into the mounted save data
+static u32 save_write_file(const char *text, u32 size) {
+    u32 file = 0;
+    u32 code = _ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci(&file, g_settings_path, FS_OPEN_WRITE_APPEND);
+    if (fs_missing(code)) {
+        code = _ZN2nn2fs10CreateFileEPKcx(g_settings_path, size);
+        if (!code) code = _ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci(&file, g_settings_path, FS_OPEN_WRITE_APPEND);
+    }
+    if (code) return code;
+    static const int flush = FS_WRITE_FLUSH;
+    code = _ZN2nn2fs11SetFileSizeENS0_10FileHandleEx(file, size);
+    if (!code) code = _ZN2nn2fs9WriteFileENS0_10FileHandleExPKvjRKNS0_11WriteOptionE(file, 0, text, size, &flush);
+    _ZN2nn2fs9CloseFileENS0_10FileHandleE(file);
+    return code;
+}
+
 static bool settings_write(void) {
     static char text[SETTINGS_MAX_FILE];
     float values[SETTING_COUNT];
@@ -221,38 +289,80 @@ static bool settings_write(void) {
         forge_log(LOG_ERROR, "personal-gathering: settings text too long; not saved");
         return false;
     }
-    u32 file = igImFileOpen(SETTINGS_FILE, "wb");
-    if (!file) {
-        forge_log(LOG_WARN, "personal-gathering: could not open %s for writing; settings not saved", SETTINGS_FILE);
+    if (!save_begin()) {
+        forge_log(LOG_WARN, "personal-gathering: save data not available; settings not saved");
         return false;
     }
-    bool ok = igImFileWrite(text, 1, at, file) == at;
-    ok = igImFileClose(file) && ok;
-    if (!ok) {
-        forge_log(LOG_WARN, "personal-gathering: could not write %s; settings not saved", SETTINGS_FILE);
+    u32 code = save_write_file(text, at);
+    save_end();
+    if (code) {
+        forge_log(LOG_WARN, "personal-gathering: could not write %s (%08X); settings not saved", g_settings_path, code);
         return false;
     }
     for (u32 i = 0; i < SETTING_COUNT; i++) g_setting_saved[i] = values[i];
     return true;
 }
 
-// Before the hooks (forge_onInit): the file's values over the defaults
+// Before the hooks (forge_onInit): the defaults, and the old file in the game folder (up to 1.18.1) over them
 static void settings_load(void) {
     for (u32 i = 0; i < SETTING_COUNT; i++) g_setting_saved[i] = setting_get(&g_settings[i]);
+    g_settings_status = T_SETTINGS_DEFAULTS;
     u32 file = igImFileOpen(SETTINGS_FILE, "rb");
-    if (!file) {
-        g_settings_status = T_SETTINGS_DEFAULTS;
-        forge_log(LOG_INFO, "personal-gathering: no %s; default settings", SETTINGS_FILE);
-        return;
-    }
+    if (!file) return;
     static char text[SETTINGS_MAX_FILE];
     u64 size = igImFileGetSize(file);
     u32 want = size > SETTINGS_MAX_FILE ? SETTINGS_MAX_FILE : (u32)size;
     u32 got = want ? (u32)igImFileRead(text, 1, want, file) : 0;
     igImFileClose(file);
-    u32 applied = settings_parse(text, got > want ? want : got);
+    u32 applied = settings_parse(text, got > want ? want : got, false);
+    g_settings_legacy = true;
+    forge_log(LOG_INFO, "personal-gathering: %u settings read from the old %s in the game folder", applied, SETTINGS_FILE);
+}
+
+// From forge_onUpdate, until it has been done: the save data's file over the values so far. Without it, the old file's
+// values (if it was there) are written into the save data. False while the save system isn't up yet.
+static bool settings_read_save(void) {
+    if (!save_begin()) return false;
+    static char text[SETTINGS_MAX_FILE];
+    u32 file = 0;
+    u32 code = _ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci(&file, g_settings_path, FS_OPEN_READ);
+    if (fs_missing(code)) {
+        if (g_settings_legacy) {
+            save_end();
+            bool moved = settings_write();
+            g_settings_status = moved ? T_SETTINGS_SAVED : T_SETTINGS_NOT_SAVED;
+            g_settings_failed = !moved;
+            forge_log(moved ? LOG_INFO : LOG_WARN, "personal-gathering: settings %s from the game folder to %s%s",
+                      moved ? "moved" : "could not be moved", g_settings_path,
+                      moved ? "; the old file is no longer used" : "");
+            return true;
+        }
+        save_end();
+        forge_log(LOG_INFO, "personal-gathering: no %s; default settings", g_settings_path);
+        return true;
+    }
+    if (code) {
+        save_end();
+        forge_log(LOG_WARN, "personal-gathering: could not open %s (%08X); settings so far kept", g_settings_path, code);
+        return true;
+    }
+    long long size = 0;
+    u32 got = 0;
+    code = _ZN2nn2fs11GetFileSizeEPxNS0_10FileHandleE(&size, file);
+    if (!code && size > 0) {
+        got = size > SETTINGS_MAX_FILE ? SETTINGS_MAX_FILE : (u32)size;
+        code = _ZN2nn2fs8ReadFileENS0_10FileHandleExPvj(file, 0, text, got);
+    }
+    _ZN2nn2fs9CloseFileENS0_10FileHandleE(file);
+    save_end();
+    if (code) {
+        forge_log(LOG_WARN, "personal-gathering: could not read %s (%08X); settings so far kept", g_settings_path, code);
+        return true;
+    }
+    u32 applied = settings_parse(text, got, true);
     g_settings_status = T_SETTINGS_LOADED;
-    forge_log(LOG_INFO, "personal-gathering: %u settings loaded from %s", applied, SETTINGS_FILE);
+    forge_log(LOG_INFO, "personal-gathering: %u settings loaded from %s", applied, g_settings_path);
+    return true;
 }
 
 // After the hooks (end of forge_onInit): from here on, a change in the menu is written
@@ -264,6 +374,20 @@ static void settings_start(void) {
 // Every frame: writes the values once they differ from the file's and have stayed the same for a moment
 static void settings_update(void) {
     if (!g_settings_ready) return;
+    if (!g_settings_read) {
+        if (g_settings_wait) {
+            g_settings_wait--;
+            return;
+        }
+        g_settings_read = settings_read_save();
+        if (!g_settings_read) {
+            g_settings_wait = SETTINGS_MOUNT_DELAY;
+            return;
+        }
+        for (u32 i = 0; i < SETTING_COUNT; i++) g_setting_seen[i] = setting_get(&g_settings[i]);
+        g_settings_wait = 0;
+        return;
+    }
     bool moving = false, changed = false;
     for (u32 i = 0; i < SETTING_COUNT; i++) {
         const Setting *s = &g_settings[i];
@@ -284,5 +408,5 @@ static void settings_update(void) {
 }
 
 static void render_settings_status(void) {
-    if (g_settings_ready && g_settings_status < T_COUNT) igTextUnformatted(tr(g_settings_status), NULL);
+    if (g_settings_ready && g_settings_read && g_settings_status < T_COUNT) igTextUnformatted(tr(g_settings_status), NULL);
 }
