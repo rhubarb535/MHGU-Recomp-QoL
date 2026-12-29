@@ -69,7 +69,9 @@ Press **Insert** → **MHGU Recomp QoL**. The **Language** list is at the top, a
 
 Automatic delivery and manual item-pouch delivery are separate options. You can turn off each feature individually. If a feature can't run (for example because another mod changed the game function it needs), its line says it is unavailable and `log.txt` says why.
 
-Your settings are saved automatically. A moment after you change a switch or slider, the plugin writes them to `mhgu_recomp_qol.ini` in the MHGU Recomp game folder, next to `mhgurecomp.ini`. The next time the game starts, it loads them from that file. The last line of the panel shows whether the settings were loaded or saved. To restore the defaults, exit the game and delete `mhgu_recomp_qol.ini`. Your game save data is not touched.
+Your settings are saved automatically. A moment after you change a switch or slider, the plugin writes them to `mhgu_recomp_qol.ini` in MHGU Recomp's save folder (`%APPDATA%\MHGURecomp\save\save_0`, next to the game's save). The settings are loaded from that file when the game's save system starts, a moment after launch. The last line of the panel shows whether the settings were loaded or saved. To restore the defaults, exit the game and delete `mhgu_recomp_qol.ini` from the save folder. The plugin writes only that file; the game's own save files are not changed.
+
+Versions up to 1.18.1 kept the file in the game folder, next to `mhgurecomp.ini`. On the first start with this version, those settings are copied to the save folder, if the recomp's Forge can still open the old file. Newer recomp versions block this, and the settings start from the defaults. To keep your old settings, copy the old `mhgu_recomp_qol.ini` into the save folder before starting the game. After that, the old file is no longer used and can be deleted.
 
 Settings from an earlier version are kept. Options that v1.17.0 merged into one (the message and reward switches, subquest delivery, and the speed switches) use the main option's saved value; their old lines are removed the next time the file is written. If something looks wrong after updating, delete the file to start from the defaults.
 
